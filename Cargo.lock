@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-de-sistema"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gtk4",
  "libc",

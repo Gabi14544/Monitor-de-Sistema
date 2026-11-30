@@ -2,9 +2,14 @@ mod dashboard;
 mod maintenance;
 mod processes;
 
-use crate::metrics;
+use crate::metrics::{self, Sample};
 use gtk::{gdk, glib, prelude::*};
-use std::{cell::RefCell, rc::Rc, sync::mpsc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 pub fn activate(app: &gtk::Application) {
     if let Some(window) = app.active_window() {
@@ -14,6 +19,7 @@ pub fn activate(app: &gtk::Application) {
 
     if let Some(settings) = gtk::Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(true);
+        settings.set_gtk_enable_animations(false);
     }
     let css = gtk::CssProvider::new();
     css.load_from_data(include_str!("theme.css"));
@@ -32,6 +38,7 @@ pub fn activate(app: &gtk::Application) {
         .default_height(680)
         .build();
     window.add_css_class("monitor-window");
+    window.set_icon_name(Some(crate::APP_ID));
     let title = label("Monitor de sistema", "window-title");
     let header = gtk::HeaderBar::builder().title_widget(&title).build();
     header.add_css_class("monitor-header");
@@ -104,8 +111,9 @@ pub fn activate(app: &gtk::Application) {
     filler.set_vexpand(true);
     sidebar.append(&filler);
     let indicator = label("●  Leyendo métricas", "live");
+    let cadence = label("", "muted");
     sidebar.append(&indicator);
-    sidebar.append(&label("Muestreo cada 2 s", "muted"));
+    sidebar.append(&cadence);
 
     let root = hbox(0);
     root.append(&sidebar);
@@ -121,55 +129,61 @@ pub fn activate(app: &gtk::Application) {
         }
     });
 
-    let latest = Rc::new(RefCell::new(None::<metrics::Snapshot>));
-    let refresh_processes = process_page.clone();
     let refresh_installed = apps_page.refresh.downgrade();
-    let read_snapshot = latest.clone();
     stack.connect_visible_child_name_notify(move |stack| {
         let current = stack.visible_child_name();
         for (name, button) in &pages {
             button.set_active(current.as_deref() == Some(*name));
         }
-        match current.as_deref() {
-            Some("processes") => {
-                if let Some(snapshot) = read_snapshot.borrow().as_ref() {
-                    refresh_processes.update(&snapshot.processes);
-                }
-            }
-            Some("installed") => {
-                if let Some(refresh) = refresh_installed.upgrade()
-                    && refresh.is_sensitive()
-                {
-                    refresh.emit_clicked();
-                }
-            }
-            _ => {}
+        if current.as_deref() == Some("installed")
+            && let Some(refresh) = refresh_installed.upgrade()
+            && refresh.is_sensitive()
+        {
+            refresh.emit_clicked();
         }
     });
 
-    let rx = metrics::monitor();
+    let (request, rx) = metrics::monitor();
     let ui_window = window.downgrade();
     let ui_stack = stack.downgrade();
+    let mut previous = None;
+    let mut pending = false;
+    let mut next_sample = Instant::now();
     glib::timeout_add_local(Duration::from_millis(250), move || {
-        if ui_window.upgrade().is_none() {
+        let (Some(window), Some(stack)) = (ui_window.upgrade(), ui_stack.upgrade()) else {
             return glib::ControlFlow::Break;
+        };
+        let current = visible_sample(&window, &stack);
+        if previous != current {
+            previous = current;
+            next_sample = Instant::now();
+            if let Some(sample) = current {
+                indicator.set_text("●  Leyendo métricas");
+                cadence.set_text(&format!("Muestreo cada {} s", sample.interval().as_secs()));
+            } else {
+                indicator.set_text("Muestreo en pausa");
+                cadence.set_text("");
+            }
         }
         match rx.try_recv() {
             Ok(snapshot) => {
-                dashboard.update(&snapshot);
-                if let Some((volumes, drives)) = &snapshot.storage {
-                    storage_page.update(volumes, drives);
+                pending = false;
+                if current == Some(snapshot.sample) {
+                    match snapshot.sample {
+                        Sample::Panel => dashboard.update(&snapshot),
+                        Sample::Processes => {
+                            if let Some(rows) = snapshot.processes {
+                                process_page.update(rows);
+                            }
+                        }
+                        Sample::Storage => {
+                            if let Some((volumes, drives)) = &snapshot.storage {
+                                storage_page.update(volumes, drives);
+                            }
+                        }
+                    }
+                    indicator.set_text("●  En vivo");
                 }
-                if ui_stack
-                    .upgrade()
-                    .and_then(|stack| stack.visible_child_name())
-                    .as_deref()
-                    == Some("processes")
-                {
-                    process_page.update(&snapshot.processes);
-                }
-                indicator.set_text("●  En vivo");
-                *latest.borrow_mut() = Some(snapshot);
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -177,10 +191,33 @@ pub fn activate(app: &gtk::Application) {
                 return glib::ControlFlow::Break;
             }
         }
+        if let Some(sample) = current
+            && !pending
+            && Instant::now() >= next_sample
+        {
+            pending = request.try_send(sample).is_ok();
+            next_sample = Instant::now() + sample.interval();
+        }
         glib::ControlFlow::Continue
     });
 
     window.present();
+}
+
+fn visible_sample(window: &gtk::ApplicationWindow, stack: &gtk::Stack) -> Option<Sample> {
+    let minimized = window
+        .surface()
+        .and_downcast::<gdk::Toplevel>()
+        .is_some_and(|toplevel| toplevel.state().contains(gdk::ToplevelState::MINIMIZED));
+    if !window.is_mapped() || minimized {
+        return None;
+    }
+    match stack.visible_child_name().as_deref() {
+        Some("panel") => Some(Sample::Panel),
+        Some("processes") => Some(Sample::Processes),
+        Some("storage") => Some(Sample::Storage),
+        _ => None,
+    }
 }
 
 fn vbox(spacing: i32) -> gtk::Box {

@@ -29,7 +29,10 @@ trap 'rm -rf "$stage"' EXIT HUP INT TERM
 chmod 0755 "$stage"
 mkdir -p "$stage/DEBIAN" dist
 install -Dm755 "$binary" "$stage/usr/bin/monitor-de-sistema"
-install -Dm644 data/io.github.Gabi14544.MonitorDeSistema.desktop     "$stage/usr/share/applications/io.github.Gabi14544.MonitorDeSistema.desktop"
+install -Dm644 data/io.github.Gabi14544.MonitorDeSistema.desktop \
+    "$stage/usr/share/applications/io.github.Gabi14544.MonitorDeSistema.desktop"
+install -Dm644 data/io.github.Gabi14544.MonitorDeSistema.svg \
+    "$stage/usr/share/icons/hicolor/scalable/apps/io.github.Gabi14544.MonitorDeSistema.svg"
 install -Dm644 README.md "$stage/usr/share/doc/monitor-de-sistema/README.md"
 size=$(du -sk "$stage" | cut -f 1)
 cat > "$stage/DEBIAN/control" <<CONTROL

@@ -3,7 +3,7 @@ use crate::storage::Volume;
 use gtk::cairo;
 use std::collections::VecDeque;
 
-const HISTORY: usize = 90;
+const HISTORY: Duration = Duration::from_secs(180);
 
 pub struct Dashboard {
     pub root: gtk::Box,
@@ -108,16 +108,34 @@ impl Dashboard {
     }
 
     pub fn update(&self, snapshot: &metrics::Snapshot) {
+        if let Some(panel) = &snapshot.panel {
+            self.update_resources(panel);
+        }
+        if let Some((volumes, _)) = &snapshot.storage {
+            self.update_disk(
+                volumes
+                    .iter()
+                    .find(|item| item.mount == std::path::Path::new("/")),
+            );
+        }
+        if let Some(processes) = &snapshot.processes {
+            self.update_top(processes);
+        }
+    }
+
+    fn update_resources(&self, snapshot: &metrics::PanelMetrics) {
         let used = snapshot.ram_total.saturating_sub(snapshot.ram_available);
         self.cpu.set_text(&percent(snapshot.cpu));
-        self.cpu_chart.push(f64::from(snapshot.cpu) / 100.);
+        self.cpu_chart
+            .push(snapshot.sampled_at, f64::from(snapshot.cpu) / 100.);
         self.ram.set_text(&bytes(used));
         self.ram_note.set_text(&format!(
             "{} disponibles de {}",
             bytes(snapshot.ram_available),
             bytes(snapshot.ram_total)
         ));
-        self.ram_chart.push(fraction(used, snapshot.ram_total));
+        self.ram_chart
+            .push(snapshot.sampled_at, fraction(used, snapshot.ram_total));
         self.swap.set_text(&if snapshot.swap_total == 0 {
             "Swap  Desactivada".into()
         } else {
@@ -148,16 +166,12 @@ impl Dashboard {
         for (index, (&core, (label, chart))) in snapshot.cores.iter().zip(cores.iter()).enumerate()
         {
             label.set_text(&format!("{index} · {}", percent(core)));
-            chart.push(f64::from(core) / 100.);
+            chart.push(snapshot.sampled_at, f64::from(core) / 100.);
         }
-        if let Some((volumes, _)) = &snapshot.storage {
-            self.update_disk(
-                volumes
-                    .iter()
-                    .find(|item| item.mount == std::path::Path::new("/")),
-            );
-        }
-        let mut sorted: Vec<_> = snapshot.processes.iter().collect();
+    }
+
+    fn update_top(&self, processes: &[metrics::Process]) {
+        let mut sorted: Vec<_> = processes.iter().collect();
         sorted.sort_unstable_by_key(|process| (std::cmp::Reverse(process.rss), process.id.pid));
         let count = sorted.len().min(5);
         let mut labels = self.top_labels.borrow_mut();
@@ -235,7 +249,7 @@ fn table_row(values: [&str; 4], header: bool) -> (gtk::Box, [gtk::Label; 4]) {
 
 struct Chart {
     area: gtk::DrawingArea,
-    values: Rc<RefCell<VecDeque<f64>>>,
+    values: Rc<RefCell<VecDeque<(Instant, f64)>>>,
 }
 
 impl Chart {
@@ -249,7 +263,7 @@ impl Chart {
             .content_height(height)
             .hexpand(width == 0)
             .build();
-        let values = Rc::new(RefCell::new(VecDeque::with_capacity(HISTORY)));
+        let values = Rc::new(RefCell::new(VecDeque::new()));
         area.set_draw_func({
             let values = values.clone();
             move |_, cr, width, height| {
@@ -259,17 +273,20 @@ impl Chart {
         Self { area, values }
     }
 
-    fn push(&self, value: f64) {
+    fn push(&self, now: Instant, value: f64) {
         let mut values = self.values.borrow_mut();
-        if values.len() == HISTORY {
+        while values
+            .front()
+            .is_some_and(|(sampled, _)| now - *sampled > HISTORY)
+        {
             values.pop_front();
         }
-        values.push_back(value.clamp(0., 1.));
+        values.push_back((now, value.clamp(0., 1.)));
         self.area.queue_draw();
     }
 }
 
-fn draw(cr: &cairo::Context, width: f64, height: f64, values: &VecDeque<f64>) {
+fn draw(cr: &cairo::Context, width: f64, height: f64, values: &VecDeque<(Instant, f64)>) {
     let width = (width - 2.).max(1.);
     let height = (height - 4.).max(1.);
     cr.set_line_width(1.);
@@ -281,17 +298,20 @@ fn draw(cr: &cairo::Context, width: f64, height: f64, values: &VecDeque<f64>) {
     }
     let _ = cr.stroke();
 
+    let Some(&(now, _)) = values.back() else {
+        return;
+    };
     cr.set_source_rgb(0.95, 0.95, 0.95);
     cr.set_line_width(1.6);
-    let step = width / (HISTORY - 1) as f64;
-    let start = 1. + (HISTORY - values.len()) as f64 * step;
-    for (index, value) in values.iter().enumerate() {
-        let x = start + index as f64 * step;
+    let mut previous = None;
+    for &(sampled, value) in values {
+        let x = 1. + width * (1. - (now - sampled).as_secs_f64() / HISTORY.as_secs_f64());
         let y = 2. + height * (1. - value);
-        if index == 0 {
-            cr.move_to(x - 0.5, y);
+        if previous.is_none_or(|previous| sampled - previous > Sample::Panel.interval() * 2) {
+            cr.move_to((x - 1.).max(1.), y);
         }
         cr.line_to(x, y);
+        previous = Some(sampled);
     }
     let _ = cr.stroke();
 }

@@ -6,13 +6,11 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users};
 
-pub const INTERVAL: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Identity {
     pub pid: u32,
     pub started: u64,
@@ -34,115 +32,191 @@ pub struct Process {
     group: Option<String>,
 }
 
-pub struct Snapshot {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Sample {
+    Panel,
+    Processes,
+    Storage,
+}
+
+impl Sample {
+    pub fn interval(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Panel => 2,
+            Self::Processes => 4,
+            Self::Storage => 10,
+        })
+    }
+}
+
+pub struct PanelMetrics {
+    pub sampled_at: Instant,
     pub cpu: f32,
     pub cores: Vec<f32>,
     pub ram_total: u64,
     pub ram_available: u64,
     pub swap_total: u64,
     pub swap_used: u64,
-    pub processes: Vec<Process>,
+}
+
+pub struct Snapshot {
+    pub sample: Sample,
+    pub panel: Option<PanelMetrics>,
+    pub processes: Option<Vec<Process>>,
     pub storage: Option<(Vec<Volume>, Vec<Drive>)>,
 }
 
-pub fn monitor() -> mpsc::Receiver<Snapshot> {
-    let (tx, rx) = mpsc::sync_channel(1);
+pub fn monitor() -> (mpsc::SyncSender<Sample>, mpsc::Receiver<Snapshot>) {
+    let (request, requests) = mpsc::sync_channel(1);
+    let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut system = System::new();
-        let mut users = Users::new_with_refreshed_list();
-        let mut groups = HashMap::new();
-        let mut tick = 0_u64;
-        let own_uid = current_uid();
-        loop {
-            let started = std::time::Instant::now();
-            system.refresh_cpu_usage();
-            system.refresh_memory();
-            if tick.is_multiple_of(30) {
-                users.refresh();
+        let mut processes = ProcessSampler::new();
+        let mut previous = None;
+        let mut last_processes: Option<Instant> = None;
+        let mut last_storage: Option<Instant> = None;
+        while let Ok(sample) = requests.recv() {
+            let now = Instant::now();
+            let changed = previous != Some(sample);
+            let sample_processes = sample == Sample::Processes
+                || (sample == Sample::Panel
+                    && (changed
+                        || last_processes
+                            .is_none_or(|last| now - last >= Sample::Processes.interval())));
+            let sample_storage = sample == Sample::Storage
+                || (sample == Sample::Panel
+                    && (changed
+                        || last_storage
+                            .is_none_or(|last| now - last >= Sample::Storage.interval())));
+            if sample == Sample::Panel || sample_processes {
+                system.refresh_cpu_usage();
             }
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::All,
-                true,
-                ProcessRefreshKind::nothing()
-                    .without_tasks()
-                    .with_cpu()
-                    .with_memory()
-                    .with_user(UpdateKind::OnlyIfNotSet)
-                    .with_exe(UpdateKind::OnlyIfNotSet),
-            );
-            let names: HashMap<_, _> = users
-                .list()
-                .iter()
-                .map(|user| (user.id(), user.name()))
-                .collect();
-            let cores: Vec<_> = system.cpus().iter().map(|cpu| cpu.cpu_usage()).collect();
-            let core_count = cores.len().max(1) as f32;
-            let mut live = HashSet::new();
-            let processes = system
-                .processes()
-                .values()
-                .map(|process| {
-                    let pid = process.pid().as_u32();
-                    let uid = process.user_id().map(|uid| **uid);
-                    let id = Identity {
-                        pid,
-                        started: process.start_time(),
-                        uid,
-                        start_ticks: if uid == Some(own_uid) {
-                            start_ticks(pid)
-                        } else {
-                            None
-                        },
-                    };
-                    live.insert(id);
-                    let executable = process.exe();
-                    let group = groups
-                        .entry(id)
-                        .or_insert_with(|| group_key(id, executable))
-                        .clone();
-                    Process {
-                        id,
-                        name: process_name(process.name(), executable),
-                        user: process.user_id().map_or_else(
-                            || "—".into(),
-                            |uid| {
-                                names
-                                    .get(uid)
-                                    .map_or_else(|| (**uid).to_string(), |name| (*name).into())
-                            },
-                        ),
-                        cpu: (process.cpu_usage() / core_count).clamp(0., 100.),
-                        rss: process.memory(),
-                        state: process_state(process.status()).into(),
-                        parent: process.parent().map(Pid::as_u32),
-                        runtime: process.run_time(),
-                        executable: executable.map(Path::to_path_buf),
-                        group,
-                    }
+            let panel = (sample == Sample::Panel).then(|| {
+                system.refresh_memory();
+                PanelMetrics {
+                    sampled_at: now,
+                    cpu: system.global_cpu_usage(),
+                    cores: system.cpus().iter().map(|cpu| cpu.cpu_usage()).collect(),
+                    ram_total: system.total_memory(),
+                    ram_available: system.available_memory(),
+                    swap_total: system.total_swap(),
+                    swap_used: system.used_swap(),
+                }
+            });
+            let processes = sample_processes.then(|| {
+                last_processes = Some(now);
+                processes.refresh(&mut system, now)
+            });
+            let storage = sample_storage.then(|| {
+                last_storage = Some(now);
+                (storage::volumes(), storage::drives())
+            });
+            previous = Some(sample);
+            if sender
+                .send(Snapshot {
+                    sample,
+                    panel,
+                    processes,
+                    storage,
                 })
-                .collect();
-            groups.retain(|id, _| live.contains(id));
-            let snapshot = Snapshot {
-                cpu: system.global_cpu_usage(),
-                cores,
-                ram_total: system.total_memory(),
-                ram_available: system.available_memory(),
-                swap_total: system.total_swap(),
-                swap_used: system.used_swap(),
-                processes,
-                storage: tick
-                    .is_multiple_of(5)
-                    .then(|| (storage::volumes(), storage::drives())),
-            };
-            match tx.try_send(snapshot) {
-                Err(mpsc::TrySendError::Disconnected(_)) => break,
-                Err(mpsc::TrySendError::Full(_)) if tick.is_multiple_of(5) => {}
-                _ => tick += 1,
+                .is_err()
+            {
+                break;
             }
-            thread::sleep(INTERVAL.saturating_sub(started.elapsed()));
         }
     });
-    rx
+    (request, receiver)
+}
+
+struct ProcessSampler {
+    uid: u32,
+    usernames: HashMap<u32, String>,
+    users_refreshed: Option<Instant>,
+    groups: HashMap<Identity, Option<String>>,
+}
+
+impl ProcessSampler {
+    fn new() -> Self {
+        Self {
+            uid: current_uid(),
+            usernames: HashMap::new(),
+            users_refreshed: None,
+            groups: HashMap::new(),
+        }
+    }
+
+    fn refresh(&mut self, system: &mut System, now: Instant) -> Vec<Process> {
+        if self
+            .users_refreshed
+            .is_none_or(|last| now - last >= Duration::from_secs(60))
+        {
+            self.usernames = Users::new_with_refreshed_list()
+                .list()
+                .iter()
+                .map(|user| (**user.id(), user.name().to_owned()))
+                .collect();
+            self.users_refreshed = Some(now);
+        }
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet),
+        );
+        let core_count = system.cpus().len().max(1) as f32;
+        let mut live = HashSet::new();
+        let rows = system
+            .processes()
+            .values()
+            .map(|process| {
+                let pid = process.pid().as_u32();
+                let uid = process.user_id().map(|uid| **uid);
+                let id = Identity {
+                    pid,
+                    started: process.start_time(),
+                    uid,
+                    start_ticks: if uid == Some(self.uid) {
+                        start_ticks(pid)
+                    } else {
+                        None
+                    },
+                };
+                live.insert(id);
+                let executable = process.exe();
+                let group = self
+                    .groups
+                    .entry(id)
+                    .or_insert_with(|| group_key(id, executable))
+                    .clone();
+                Process {
+                    id,
+                    name: process_name(process.name(), executable),
+                    user: uid.map_or_else(
+                        || "—".into(),
+                        |uid| {
+                            self.usernames
+                                .get(&uid)
+                                .cloned()
+                                .unwrap_or_else(|| uid.to_string())
+                        },
+                    ),
+                    cpu: (process.cpu_usage() / core_count).clamp(0., 100.),
+                    rss: process.memory(),
+                    state: process_state(process.status()).into(),
+                    parent: process.parent().map(Pid::as_u32),
+                    runtime: process.run_time(),
+                    executable: executable.map(Path::to_path_buf),
+                    group,
+                }
+            })
+            .collect();
+        self.groups.retain(|id, _| live.contains(id));
+        rows
+    }
 }
 
 fn process_name(name: &std::ffi::OsStr, executable: Option<&Path>) -> String {
@@ -379,6 +453,34 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     #[test]
+    fn sampling_only_reads_resources_needed_by_the_requested_view() {
+        let (request, samples) = monitor();
+        let sample = |view| {
+            request.send(view).unwrap();
+            samples.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        let storage = sample(Sample::Storage);
+        assert!(
+            storage.storage.is_some() && storage.panel.is_none() && storage.processes.is_none()
+        );
+        let panel = sample(Sample::Panel);
+        assert!(panel.panel.is_some() && panel.processes.is_some() && panel.storage.is_some());
+        let next_panel = sample(Sample::Panel);
+        assert!(
+            next_panel.panel.is_some()
+                && next_panel.processes.is_none()
+                && next_panel.storage.is_none()
+        );
+        let processes = sample(Sample::Processes);
+        assert!(
+            processes.processes.is_some()
+                && processes.panel.is_none()
+                && processes.storage.is_none()
+        );
+        assert!(matches!(samples.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
     fn sampling_does_not_count_threads_as_separate_processes() {
         let (tx, rx) = mpsc::channel();
         let held_thread = thread::spawn(move || {
@@ -387,22 +489,18 @@ mod tests {
             thread::park();
         });
         let tid = rx.recv().unwrap();
-        let snapshot = monitor().recv_timeout(Duration::from_secs(5));
+        let (request, samples) = monitor();
+        request.send(Sample::Processes).unwrap();
+        let snapshot = samples.recv_timeout(Duration::from_secs(5));
         held_thread.thread().unpark();
         held_thread.join().unwrap();
-        let snapshot = snapshot.unwrap();
+        let processes = snapshot.unwrap().processes.unwrap();
         assert!(
-            snapshot
-                .processes
+            processes
                 .iter()
                 .any(|process| process.id.pid == std::process::id())
         );
-        assert!(
-            snapshot
-                .processes
-                .iter()
-                .all(|process| process.id.pid != tid)
-        );
+        assert!(processes.iter().all(|process| process.id.pid != tid));
     }
 
     #[test]

@@ -1,11 +1,12 @@
 use super::*;
 use crate::metrics::{ApplicationGroup, Process};
 use gtk::{gio, pango};
-use std::{cmp::Ordering, marker::PhantomData};
+use std::{cmp::Ordering, collections::BTreeMap, marker::PhantomData};
 
-#[derive(Clone)]
 pub struct Processes {
     pub root: gtk::Box,
+    views: gtk::Stack,
+    latest: Rc<RefCell<Vec<Process>>>,
     processes: Table<Process>,
     applications: Table<ApplicationGroup>,
 }
@@ -105,23 +106,51 @@ impl Processes {
         views.add_titled(&applications.root, Some("app-list"), "Por aplicación");
         root.append(&views);
 
+        let latest = Rc::new(RefCell::new(Vec::new()));
+        views.connect_visible_child_name_notify({
+            let latest = latest.clone();
+            let processes = processes.clone();
+            let applications = applications.clone();
+            move |views| update_visible(views, &latest.borrow(), &processes, &applications)
+        });
         Self {
             root,
+            views,
+            latest,
             processes,
             applications,
         }
     }
 
-    pub fn update(&self, snapshot: &[Process]) {
-        self.processes.update(snapshot.to_vec());
-        self.applications.update(metrics::applications(snapshot));
+    pub fn update(&self, snapshot: Vec<Process>) {
+        *self.latest.borrow_mut() = snapshot;
+        update_visible(
+            &self.views,
+            &self.latest.borrow(),
+            &self.processes,
+            &self.applications,
+        );
+    }
+}
+
+fn update_visible(
+    views: &gtk::Stack,
+    snapshot: &[Process],
+    processes: &Table<Process>,
+    applications: &Table<ApplicationGroup>,
+) {
+    if views.visible_child_name().as_deref() == Some("app-list") {
+        applications.update(metrics::applications(snapshot));
+    } else {
+        processes.update(snapshot.to_vec());
     }
 }
 
 trait Row: Clone + 'static {
-    type Key: PartialEq;
+    type Key: Ord;
     fn key(&self) -> Self::Key;
     fn matches(&self, term: &str) -> bool;
+    fn same_columns(&self, other: &Self) -> bool;
 }
 
 impl Row for Process {
@@ -136,6 +165,14 @@ impl Row for Process {
             || self.user.to_lowercase().contains(term)
             || self.id.pid.to_string().contains(term)
     }
+
+    fn same_columns(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.user == other.user
+            && self.state == other.state
+            && self.cpu == other.cpu
+            && self.rss == other.rss
+    }
 }
 
 impl Row for ApplicationGroup {
@@ -147,6 +184,13 @@ impl Row for ApplicationGroup {
 
     fn matches(&self, term: &str) -> bool {
         self.name.to_lowercase().contains(term) || self.user.to_lowercase().contains(term)
+    }
+
+    fn same_columns(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.user == other.user
+            && self.cpu == other.cpu
+            && self.processes.len() == other.processes.len()
     }
 }
 
@@ -339,14 +383,17 @@ impl<T: Row> Table<T> {
     }
 
     fn update(&self, rows: Vec<T>) {
-        let selected = self
-            .selection
-            .selected_item()
-            .and_downcast::<glib::BoxedAnyObject>()
-            .map(|row| row.borrow::<T>().key());
-        let rows: Vec<_> = rows.into_iter().map(glib::BoxedAnyObject::new).collect();
-        self.store.splice(0, self.store.n_items(), &rows);
-        if let Some(selected) = selected {
+        let selected_key = || {
+            self.selection
+                .selected_item()
+                .and_downcast::<glib::BoxedAnyObject>()
+                .map(|row| row.borrow::<T>().key())
+        };
+        let selected = selected_key();
+        update_store(&self.store, rows);
+        if let Some(selected) = selected
+            && selected_key().as_ref() != Some(&selected)
+        {
             let position = (0..self.sorted.n_items()).find(|&position| {
                 self.sorted
                     .item(position)
@@ -386,7 +433,8 @@ impl<T: Row> Table<T> {
                         .selected_item()
                         .and_downcast::<glib::BoxedAnyObject>(),
                 ) {
-                    show(window.upcast_ref(), row.borrow::<T>().clone());
+                    let data = row.borrow::<T>().clone();
+                    show(window.upcast_ref(), data);
                 }
             }
         });
@@ -397,10 +445,47 @@ impl<T: Row> Table<T> {
                     parent.upgrade(),
                     sorted.item(index).and_downcast::<glib::BoxedAnyObject>(),
                 ) {
-                    show(window.upcast_ref(), row.borrow::<T>().clone());
+                    let data = row.borrow::<T>().clone();
+                    show(window.upcast_ref(), data);
                 }
             }
         });
+    }
+}
+
+fn update_store<T: Row>(store: &gio::ListStore, rows: Vec<T>) {
+    let mut upcoming: BTreeMap<_, _> = rows.into_iter().map(|row| (row.key(), row)).collect();
+    let existing: Vec<_> = store
+        .iter::<glib::BoxedAnyObject>()
+        .filter_map(Result::ok)
+        .collect();
+    let mut position = 0;
+    let mut removed = 0;
+    let mut additions = Vec::new();
+
+    for item in existing {
+        let Some(updated) = upcoming.remove(&item.borrow::<T>().key()) else {
+            removed += 1;
+            continue;
+        };
+        if !item.borrow::<T>().same_columns(&updated) {
+            removed += 1;
+            additions.push(glib::BoxedAnyObject::new(updated));
+            continue;
+        }
+        if removed > 0 || !additions.is_empty() {
+            store.splice(position, removed, &additions);
+            position += additions.len() as u32;
+            removed = 0;
+            additions.clear();
+        }
+        // Unchanged columns can keep the row and still expose current detail data.
+        *item.borrow_mut::<T>() = updated;
+        position += 1;
+    }
+    additions.extend(upcoming.into_values().map(glib::BoxedAnyObject::new));
+    if removed > 0 || !additions.is_empty() {
+        store.splice(position, removed, &additions);
     }
 }
 
@@ -576,4 +661,68 @@ fn application_detail(parent: &gtk::Window, group: ApplicationGroup) {
     detail.add_button("Cerrar", gtk::ResponseType::Close);
     detail.connect_response(|dialog, _| dialog.close());
     detail.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone)]
+    struct TestRow(u32, &'static str, u32);
+
+    impl Row for TestRow {
+        type Key = u32;
+
+        fn key(&self) -> Self::Key {
+            self.0
+        }
+
+        fn matches(&self, term: &str) -> bool {
+            self.1.contains(term)
+        }
+
+        fn same_columns(&self, other: &Self) -> bool {
+            self.1 == other.1
+        }
+    }
+
+    #[test]
+    fn reuses_unchanged_rows_and_keeps_their_details_current() {
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let row_at = |index| {
+            store
+                .item(index)
+                .and_downcast::<glib::BoxedAnyObject>()
+                .unwrap()
+        };
+        update_store(
+            &store,
+            vec![
+                TestRow(1, "a", 1),
+                TestRow(2, "b", 1),
+                TestRow(3, "c", 1),
+                TestRow(4, "d", 1),
+            ],
+        );
+        let first = row_at(0);
+        let changed = row_at(1);
+        let last = row_at(3);
+
+        update_store(
+            &store,
+            vec![
+                TestRow(1, "a", 2),
+                TestRow(2, "B", 2),
+                TestRow(4, "d", 2),
+                TestRow(5, "e", 1),
+            ],
+        );
+        assert_eq!(row_at(0), first);
+        assert_eq!(first.borrow::<TestRow>().2, 2);
+        assert_ne!(row_at(1), changed);
+        assert_eq!(row_at(1).borrow::<TestRow>().1, "B");
+        assert_eq!(row_at(2), last);
+        assert_eq!(store.n_items(), 4);
+        assert_eq!(row_at(3).borrow::<TestRow>().0, 5);
+    }
 }
