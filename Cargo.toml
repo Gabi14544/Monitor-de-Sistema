@@ -1,0 +1,16 @@
+[package]
+name = "monitor-de-sistema"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Monitor de recursos y mantenimiento para Linux Mint"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.10.3" }
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
+sysinfo = { version = "0.37.2", default-features = false, features = ["system", "user"] }
+walkdir = "2.5"
+
+[profile.release]
+strip = "debuginfo"

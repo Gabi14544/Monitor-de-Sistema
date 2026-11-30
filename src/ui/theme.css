@@ -1,0 +1,169 @@
+@define-color monitor_bg #080808;
+@define-color monitor_panel #111111;
+@define-color monitor_hover #242424;
+@define-color monitor_muted #b5b5b5;
+@define-color monitor_rule #363636;
+@define-color monitor_text #f5f5f5;
+
+window.monitor-window, window.monitor-dialog {
+    background: @monitor_bg;
+    color: @monitor_text;
+}
+.monitor-header {
+    background: @monitor_bg;
+    color: @monitor_text;
+    box-shadow: none;
+    border-bottom: 1px solid @monitor_rule;
+    padding: 5px 10px;
+}
+.window-title {
+    font-size: 14px;
+    font-weight: 650;
+}
+.sidebar {
+    background: #0d0d0d;
+    padding: 20px 12px 18px;
+    border-right: 1px solid @monitor_rule;
+}
+.page {
+    padding: 20px 24px 22px;
+}
+.page-title {
+    font-size: 27px;
+    font-weight: 700;
+}
+.section-title {
+    font-size: 16px;
+    font-weight: 700;
+}
+.metric-title {
+    font-size: 13px;
+    font-weight: 650;
+}
+.metric-value {
+    font-family: monospace;
+    font-size: 26px;
+    font-weight: 700;
+}
+.mono, .live {
+    font-family: monospace;
+}
+.live {
+    font-size: 12px;
+    color: @monitor_text;
+}
+.muted, .empty {
+    color: @monitor_muted;
+}
+.empty {
+    padding: 15px;
+}
+.outline, .metric-card {
+    border: 1px solid @monitor_text;
+    border-radius: 8px;
+    background: @monitor_panel;
+}
+.metric-card {
+    padding: 12px 14px;
+}
+.section-content {
+    padding: 12px 14px;
+}
+.monitor-window button, .monitor-dialog button {
+    background: @monitor_panel;
+    color: @monitor_text;
+    border: 1px solid @monitor_text;
+    border-radius: 6px;
+    box-shadow: none;
+    text-shadow: none;
+    padding-left: 11px;
+    padding-right: 11px;
+}
+.monitor-header button, .monitor-window button.nav-button {
+    border-color: transparent;
+    background: transparent;
+}
+.monitor-window button.nav-button {
+    min-height: 35px;
+}
+.monitor-window button.nav-button:checked {
+    background: @monitor_hover;
+    border-color: @monitor_text;
+}
+.monitor-window button:hover, .monitor-dialog button:hover {
+    background: @monitor_hover;
+}
+.monitor-window stackswitcher button:checked {
+    background: @monitor_text;
+    color: @monitor_bg;
+}
+.monitor-window button:disabled, .monitor-dialog button:disabled {
+    color: @monitor_muted;
+    border-color: @monitor_rule;
+}
+.monitor-dialog button.danger {
+    background: @monitor_text;
+    color: @monitor_bg;
+    font-weight: 700;
+}
+.monitor-dialog button.danger:hover {
+    background: #d4d4d4;
+}
+.monitor-window entry, .monitor-window searchentry {
+    background: @monitor_bg;
+    color: @monitor_text;
+    border-color: @monitor_text;
+    border-radius: 6px;
+    box-shadow: none;
+}
+.monitor-window button:focus-visible, .monitor-dialog button:focus-visible,
+.monitor-window entry:focus-visible, .monitor-window searchentry:focus-within {
+    outline: 2px solid white;
+    outline-offset: 2px;
+}
+.monitor-window columnview, .monitor-window columnview listview, .monitor-window list {
+    background: @monitor_panel;
+    color: @monitor_text;
+}
+.monitor-window columnview header, .table-header {
+    background: #191919;
+    border-bottom: 1px solid @monitor_rule;
+}
+.monitor-window columnview header button {
+    border: none;
+    border-radius: 0;
+    background: #191919;
+    font-weight: 650;
+}
+.monitor-window columnview row, .monitor-window list row {
+    border-bottom: 1px solid @monitor_rule;
+}
+.monitor-window columnview row:selected, .monitor-window list row:selected {
+    background: #303030;
+    color: white;
+}
+.monitor-window columnview row:hover, .monitor-window list row:hover {
+    background: @monitor_hover;
+}
+.table-header, .table-row {
+    padding: 6px 12px;
+}
+.dialog-content {
+    padding: 15px 17px;
+}
+.divider {
+    border-bottom: 1px solid @monitor_rule;
+}
+.monitor-window progressbar trough {
+    background: #272727;
+    border: 1px solid #686868;
+    border-radius: 4px;
+    min-height: 7px;
+}
+.monitor-window progressbar progress {
+    background: @monitor_text;
+    border: none;
+    border-radius: 3px;
+    min-width: 2px;
+    min-height: 7px;
+}
